@@ -1,7 +1,7 @@
 import asyncio
 import logging
 import websockets
-from websockets.exceptions import ConnectionClosedOK, InvalidStatus
+from websockets.exceptions import ConnectionClosed, ConnectionClosedOK, InvalidStatus
 from typing import Callable, Optional, Union
 import json
 import ssl
@@ -155,50 +155,55 @@ class AsyncWebsocketBase(Endpoint, ABC):
         self._tasks.append(receive_task)
 
     async def _receive(self):
-        """
-        Run as a task from `open`. Messages go to the `message` handler or the `receive` queue;
-        a refusal (`message` and no `data`) becomes a NeuphonicError for the `error` handler or
-        `receive`.
-        """
+        """Run as a task from `open`: dispatch each message until the connection ends."""
+        ws = self._ws  # a handler may reopen the client: this task only ever owns `ws`
+        refused = False
+
         try:
-            async for message in self._ws:
-                if not isinstance(message, str):
-                    continue
-
-                payload = json.loads(message)
-
-                if "data" not in payload and "message" in payload:
-                    await self._handle_error(
-                        NeuphonicError(
-                            payload["message"],
-                            context_id=(
-                                None
-                                if payload.get("context_id") is None
-                                else str(payload["context_id"])
-                            ),
-                        )
-                    )
-                    continue
-
-                message = APIResponse[self.response_type](**payload)
-
-                if self.event_handlers.message is not None:
-                    await self.event_handlers.message(message)
-                else:
-                    await self.message_queue.put(message)
-        except ConnectionClosedOK:
-            pass
+            async for message in ws:
+                if isinstance(message, str):
+                    refused = await self._dispatch(json.loads(message)) or refused
+        except ConnectionClosed as e:
+            # The server closes the socket right after a refusal, which was already reported.
+            # Behind a proxy that close can arrive as abnormal (1006) rather than OK (1000).
+            if not (refused or isinstance(e, ConnectionClosedOK)):
+                await self._handle_error(e)
         except asyncio.CancelledError:
             raise
         except Exception as e:
             await self._handle_error(e)
         finally:
-            self.message_queue.put_nowait(_CLOSED)
+            try:
+                if self.event_handlers.close:
+                    await self.event_handlers.close()
+            finally:
+                if self._ws is ws:
+                    await self.close()
 
-            if self.event_handlers.close:
-                await self.event_handlers.close()
+    async def _dispatch(self, payload: dict) -> bool:
+        """
+        Send a message to the `message` handler or the `receive` queue. A refusal (`message`
+        and no `data`) becomes a NeuphonicError for the `error` handler or `receive` instead;
+        returns True for a refusal.
+        """
+        if "data" not in payload and "message" in payload:
+            context_id = payload.get("context_id")
+            await self._handle_error(
+                NeuphonicError(
+                    payload["message"],
+                    context_id=None if context_id is None else str(context_id),
+                )
+            )
+            return True
 
-            await self.close()
+        message = APIResponse[self.response_type](**payload)
+
+        if self.event_handlers.message is not None:
+            await self.event_handlers.message(message)
+        else:
+            await self.message_queue.put(message)
+
+        return False
 
     async def _handle_error(self, error: Exception):
         if self.event_handlers.error is not None:
@@ -221,6 +226,8 @@ class AsyncWebsocketBase(Endpoint, ABC):
         ------
         AssertionError
             If the message is not a string or dictionary.
+        ConnectionError
+            If the connection is not open, e.g. the server closed it after refusing a request.
         """
         assert isinstance(
             message, (str, dict)
@@ -228,7 +235,14 @@ class AsyncWebsocketBase(Endpoint, ABC):
 
         message = message if isinstance(message, str) else json.dumps(message)
 
-        await self._ws.send(message)
+        if self._closed:
+            raise ConnectionError("The websocket connection is closed.")
+
+        try:
+            await self._ws.send(message)
+        except ConnectionClosed as e:
+            # e.g. the server closes the socket right after refusing a request.
+            raise ConnectionError("The websocket connection is closed.") from e
 
     async def receive(self):
         """
@@ -264,6 +278,8 @@ class AsyncWebsocketBase(Endpoint, ABC):
             return
 
         self._closed = True
+        # Queued here, not in `_receive`: that task may be cancelled before it ever starts.
+        self.message_queue.put_nowait(_CLOSED)
         current = asyncio.current_task()
 
         for task in self._tasks:

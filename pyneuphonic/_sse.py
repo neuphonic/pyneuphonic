@@ -1,5 +1,6 @@
 import httpx
 import json
+import re
 import warnings
 from contextlib import aclosing
 from typing import Generator, AsyncGenerator, Optional, Union
@@ -65,6 +66,27 @@ class SSEClientBase(Endpoint):
         body = {"text": text, **to_dict(tts_config)}
         body.pop("timestamps", None)
         return body
+
+    @staticmethod
+    def _error_page(response: httpx.Response) -> Optional[NeuphonicError]:
+        """
+        A failed response that is not an event stream, e.g. a gateway's HTML 502 page. Its lines
+        are not `data:` events, so without this check `send` would yield nothing and no error.
+        (Server refusals are event streams too, and are raised by `_parse_message`.)
+        """
+        content_type = response.headers.get("content-type", "")
+
+        if response.is_success or content_type.startswith("text/event-stream"):
+            return None
+
+        body = response.text.strip()
+        title = re.search(r"<title>(.*?)</title>", body, re.IGNORECASE | re.DOTALL)
+        body = (title.group(1).strip() if title else body)[:200]
+        return NeuphonicError(
+            f"Status {response.status_code} error received: {body}",
+            status_code=response.status_code,
+            errors=[body] if body else [],
+        )
 
     @property
     def _send_headers(self) -> dict:
@@ -137,6 +159,11 @@ class SSEClient(SSEClientBase):
             json=self._body(text, tts_config),
             timeout=timeout,
         ) as response:
+            if not response.is_success:
+                response.read()
+                if error := self._error_page(response):
+                    raise error
+
             for message in response.iter_lines():
                 parsed_message = self._parse_message(message)
 
@@ -174,6 +201,11 @@ class AsyncSSEClient(SSEClientBase):
                 json=self._body(text, tts_config),
                 timeout=timeout,
             ) as response:
+                if not response.is_success:
+                    await response.aread()
+                    if error := self._error_page(response):
+                        raise error
+
                 # Close httpx's line iterator even when an error event is raised mid-stream,
                 # or it is finalised after the event loop has gone ("Task was destroyed").
                 async with aclosing(response.aiter_lines()) as lines:

@@ -1,6 +1,7 @@
 """Unit tests for timestamps, phoneme markup, stream control and error handling."""
 
 import asyncio
+import contextlib
 import json
 import os
 import tempfile
@@ -99,10 +100,15 @@ def test_phoneme_rejects_bad_input(bad):
 
 
 def test_pause_rejects_bad_input():
-    with pytest.raises(ValueError):
-        pause(-1)
-    with pytest.raises(ValueError):
-        pause(1, "min")
+    for bad in [(-1,), (1, "min"), (float("inf"),), (float("nan"),)]:
+        with pytest.raises(ValueError):
+            pause(*bad)
+
+
+def test_pause_never_uses_exponent_notation():
+    # The server only parses plain decimals: <pause:\d+(\.\d+)?(ms|s)>
+    assert pause(1e-5, "s") == "<pause:0.00001s>"
+    assert pause(250.0) == "<pause:250ms>"
 
 
 # --- urls ---------------------------------------------------------------------------------
@@ -155,6 +161,54 @@ def test_sse_error_event_raises_neuphonic_error(
         list(client.tts.SSEClient().send("Hello."))
 
     assert error.value.status_code == 429
+    assert error.value.errors == ["Connection limit exceeded."]
+
+
+def _patch_stream(mocker, response):
+    """Make the sync and async SSE clients receive `response` (a real httpx.Response)."""
+    request = httpx.Request("POST", "https://api.neuphonic.com/sse/speak/en")
+    response.request = request
+    mocker.patch("httpx.stream", return_value=contextlib.nullcontext(response))
+    transport = httpx.MockTransport(lambda r: response)
+    async_client = httpx.AsyncClient
+    mocker.patch("httpx.AsyncClient", lambda: async_client(transport=transport))
+
+
+@pytest.mark.asyncio
+async def test_sse_gateway_error_page_raises_instead_of_yielding_nothing(
+    client: Neuphonic, mocker: MockerFixture
+):
+    page = "<!DOCTYPE html><title>502: Bad gateway</title>"
+    _patch_stream(
+        mocker, httpx.Response(502, headers={"content-type": "text/html"}, text=page)
+    )
+
+    with pytest.raises(NeuphonicError) as error:
+        list(client.tts.SSEClient().send("Hello."))
+    assert error.value.status_code == 502
+    assert error.value.errors == ["502: Bad gateway"]
+
+    with pytest.raises(NeuphonicError) as error:
+        async for _ in client.tts.AsyncSSEClient().send("Hello."):
+            pass
+    assert error.value.status_code == 502
+
+
+def test_sse_refusal_event_stream_with_error_status_is_parsed(
+    client: Neuphonic, mocker: MockerFixture
+):
+    # The api-server refuses with a non-200 *event stream*: its message must not be lost.
+    body = 'event: error\ndata: {"status_code": 429, "errors": ["Connection limit exceeded."]}\n\n'
+    _patch_stream(
+        mocker,
+        httpx.Response(
+            429, headers={"content-type": "text/event-stream; charset=utf-8"}, text=body
+        ),
+    )
+
+    with pytest.raises(NeuphonicError) as error:
+        list(client.tts.SSEClient().send("Hello."))
+
     assert error.value.errors == ["Connection limit exceeded."]
 
 
@@ -273,7 +327,17 @@ class FakeSocket:
         if not self.incoming:
             raise StopAsyncIteration
         await asyncio.sleep(0)
-        return self.incoming.pop(0)
+        item = self.incoming.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+
+class OpenSocket(FakeSocket):
+    """A socket the server never closes."""
+
+    async def __anext__(self):
+        await asyncio.Event().wait()
 
 
 async def _open(client, mocker, incoming=(), config=None):
@@ -301,9 +365,13 @@ async def test_websocket_url_carries_timestamps(
 
 @pytest.mark.asyncio
 async def test_websocket_send_helpers(client: Neuphonic, mocker: MockerFixture):
-    ws, socket = await _open(client, mocker)
-    socket.incoming = []
+    socket = OpenSocket([])
+    mocker.patch(
+        "websockets.connect", new_callable=mocker.AsyncMock, return_value=socket
+    )
+    ws = client.tts.AsyncWebsocketClient()
     await ws.open()
+    await asyncio.sleep(0)
 
     await ws.send("Hello", autocomplete=True, context_id="1")
     await ws.reset()
@@ -368,6 +436,40 @@ async def test_websocket_rejection_raised_by_receive(
         await asyncio.wait_for(ws.receive(), 1)
 
 
+@pytest.mark.parametrize("close_ok", [True, False])
+@pytest.mark.asyncio
+async def test_websocket_close_after_rejection_is_not_a_second_error(
+    client: Neuphonic, mocker: MockerFixture, close_ok
+):
+    from websockets.exceptions import ConnectionClosedError, ConnectionClosedOK
+
+    # The server closes right after refusing; via a proxy the close can arrive as abnormal.
+    close = (ConnectionClosedOK if close_ok else ConnectionClosedError)(None, None)
+    rejection = json.dumps({"message": "Unsupported phoneme", "context_id": "1"})
+    ws, socket = await _open(client, mocker, incoming=[rejection, close])
+    await ws.open()
+
+    with pytest.raises(NeuphonicError):
+        await asyncio.wait_for(ws.receive(), 1)
+    with pytest.raises(ConnectionError):
+        await asyncio.wait_for(ws.receive(), 1)
+
+
+@pytest.mark.asyncio
+async def test_websocket_abnormal_close_without_rejection_is_reported(
+    client: Neuphonic, mocker: MockerFixture
+):
+    from websockets.exceptions import ConnectionClosedError
+
+    ws, socket = await _open(
+        client, mocker, incoming=[ConnectionClosedError(None, None)]
+    )
+    await ws.open()
+
+    with pytest.raises(ConnectionClosedError):
+        await asyncio.wait_for(ws.receive(), 1)
+
+
 @pytest.mark.asyncio
 async def test_websocket_open_refused_reports_reason(
     client: Neuphonic, mocker: MockerFixture
@@ -412,13 +514,95 @@ async def test_websocket_receive_raises_once_server_closes(
 
 
 @pytest.mark.asyncio
+async def test_websocket_receive_raises_when_closed_right_after_open(
+    client: Neuphonic, mocker: MockerFixture
+):
+    ws, socket = await _open(client, mocker)
+    await ws.open()
+    await ws.close()  # the receive task is cancelled before it has started
+
+    with pytest.raises(ConnectionError):
+        await asyncio.wait_for(ws.receive(), 1)
+
+
+@pytest.mark.asyncio
+async def test_websocket_send_on_closed_connection_raises_connection_error(
+    client: Neuphonic, mocker: MockerFixture
+):
+    from websockets.exceptions import ConnectionClosedOK
+
+    ws, socket = await _open(client, mocker)
+
+    with pytest.raises(ConnectionError):
+        await ws.send("Before open.")
+
+    await ws.open()
+    socket.send = mocker.AsyncMock(side_effect=ConnectionClosedOK(None, None))
+
+    with pytest.raises(ConnectionError):  # the server closed it, e.g. after a refusal
+        await ws.send("Hello.")
+
+    await ws.close()
+
+    with pytest.raises(ConnectionError):
+        await ws.send("After close.")
+
+
+@pytest.mark.asyncio
+async def test_websocket_reopen_from_error_handler_keeps_new_connection(
+    client: Neuphonic, mocker: MockerFixture
+):
+    from websockets.exceptions import ConnectionClosedOK
+
+    # The server refuses a request, then closes; the error handler reconnects (as documented).
+    rejection = json.dumps({"message": "Unsupported phoneme", "context_id": None})
+    first = FakeSocket([rejection, ConnectionClosedOK(None, None)])
+    second = OpenSocket([])
+    mocker.patch(
+        "websockets.connect", new_callable=mocker.AsyncMock, side_effect=[first, second]
+    )
+    ws = client.tts.AsyncWebsocketClient()
+    reopened = asyncio.Event()
+
+    async def on_error(e):
+        await ws.open()
+        reopened.set()
+
+    ws.on(WebsocketEvents.ERROR, on_error)
+    await ws.open()
+    await asyncio.wait_for(reopened.wait(), 1)
+    for _ in range(5):
+        await asyncio.sleep(0)  # let the first connection's task finish
+
+    assert second.closed == 0
+    await ws.send("Hello.")
+    assert second.sent == ["Hello."]
+    await ws.close()
+
+
+@pytest.mark.asyncio
+async def test_websocket_close_handler_raising_does_not_hang_receive(
+    client: Neuphonic, mocker: MockerFixture
+):
+    audio = json.dumps({"data": {"audio": "AAA=", "stop": True}})
+    ws, socket = await _open(client, mocker, incoming=[audio])
+
+    async def on_close():
+        raise RuntimeError("user bug")
+
+    ws.on(WebsocketEvents.CLOSE, on_close)
+    await ws.open()
+
+    assert (await asyncio.wait_for(ws.receive(), 1)).data.stop is True
+    with pytest.raises(ConnectionError):
+        await asyncio.wait_for(ws.receive(), 1)
+    assert socket.closed == 1
+
+
+@pytest.mark.asyncio
 async def test_websocket_open_twice_closes_the_first_socket(
     client: Neuphonic, mocker: MockerFixture
 ):
-    class OpenSocket(FakeSocket):
-        async def __anext__(self):
-            await asyncio.Event().wait()  # the server never closes it
-
     first, second = OpenSocket([]), OpenSocket([])
     mocker.patch(
         "websockets.connect", new_callable=mocker.AsyncMock, side_effect=[first, second]

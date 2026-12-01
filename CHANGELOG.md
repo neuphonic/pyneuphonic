@@ -20,11 +20,17 @@
 - Query parameters are URL-encoded.
 - `save_audio` and the players skip messages without audio instead of crashing.
 - The async SSE client no longer leaves a pending task behind after an error event.
+- The SSE clients raise `NeuphonicError` for a non-stream error response (e.g. a gateway's 502
+  page) instead of silently yielding nothing.
+- A refused websocket request is reported once, not again as a connection error when the
+  server then closes the socket; reconnecting from the `error` handler keeps the new connection.
 
 ### Behaviour changes
-- Server refusals raise `NeuphonicError` (an `Exception` subclass) instead of a bare
-  `Exception` (SSE) or `ConnectionError` (refused websocket upgrade).
-- `receive()` raises `ConnectionError` once the connection is closed and drained.
+- Server refusals raise `NeuphonicError` instead of a bare `Exception` (SSE errors and refused
+  websocket connections); other websocket connection failures raise `ConnectionError`. Both
+  are `Exception` subclasses, so existing `except Exception` code still catches them.
+- `receive()` raises `ConnectionError` once the connection is closed and drained, and `send()`
+  raises `ConnectionError` on a closed connection (it raised `websockets` errors).
 
 ### Tests
 - Unit tests no longer need QA credentials. e2e tests only run with `NEUPHONIC_E2E=1`.

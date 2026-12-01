@@ -196,8 +196,9 @@ asyncio.run(main())
 ```
 
 Each `word` has `text`, `start_ms`, `duration_ms`, `end_ms`, `char_start` and `char_end`. Times
-are measured from the start of the stream, and offsets point into the text you sent: `$42` comes
-back as one word spanning its whole read-out. Voices without timing data return
+are measured from the start of the stream, and offsets point into the text you sent (all of it
+joined, if you send in several pieces, e.g. streamed LLM tokens): `$42` comes back as one word
+spanning its whole read-out. Both restart at zero after `reset()` or `cancel()`. Voices without timing data return
 `alignment=None` with `alignment_unavailable` saying why. The raw arrays are on
 `message.data.alignment` (`units`, `unit_start_times_ms`, `unit_durations_ms`,
 `char_start_offsets`, `char_end_offsets`).
@@ -256,11 +257,12 @@ If the server refuses a request, the SDK raises (or passes to your error handler
 - `ws.open()` raises it when the connection is refused, e.g. an invalid API key, your plan's
   connection limit, or an unknown `voice_id`.
 - On an open websocket, a refused request (such as unsupported `<phoneme:...>` markup) goes to
-  the `WebsocketEvents.ERROR` handler, or is raised by `ws.receive()` if no handler is set.
+  the `WebsocketEvents.ERROR` handler, or is raised by `ws.receive()` if no handler is set. The
+  server then closes the connection, so open a new one to continue.
 - The SSE clients raise it for an `error` event.
 
-Once a websocket has closed and its messages have been read, `ws.receive()` raises
-`ConnectionError` instead of waiting forever.
+Once a websocket has closed, `ws.send()` raises `ConnectionError`, and so does `ws.receive()`
+after the messages already received have been read (instead of waiting forever).
 
 ```python
 from pyneuphonic import NeuphonicError, WebsocketEvents

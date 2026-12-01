@@ -256,8 +256,9 @@ class WordTiming(BaseModel):
 
 class Alignment(BaseModel):
     """
-    Word timings sent with `TTSConfig(timestamps=True)`. The lists line up by index. Times
-    restart at zero after `<RESET>`/`<CANCEL>`; offsets index the text you sent.
+    Word timings sent with `TTSConfig(timestamps=True)`. The lists line up by index. Times and
+    character offsets count from the start of the stream, i.e. offsets index everything sent
+    since the connection opened, joined; both restart at zero after `<RESET>`/`<CANCEL>`.
     """
 
     model_config = ConfigDict(populate_by_name=True, extra="allow")
