@@ -145,29 +145,30 @@ async def test_cancel(ws_client):
             autocomplete=True,
             context_id="old",
         )
-        await asyncio.sleep(0.5)
+        old = [await asyncio.wait_for(ws.receive(), TIMEOUT)]  # it has started speaking
         await ws.cancel()
         await ws.send("Sure, go ahead.", autocomplete=True, context_id="new")
-        messages = await collect_until_stop(ws, "new")
+        messages = old + await collect_until_stop(ws, "new")
+
+        # Nothing more of the cancelled reply arrives after the new one has finished.
+        with pytest.raises(asyncio.TimeoutError):
+            late = await asyncio.wait_for(ws.receive(), 2)
+            pytest.fail(f"audio arrived after the new reply: {late.data.context_id}")
     finally:
         await ws.close()
 
-    # The cancelled reply never gets its final stop message.
+    # The cancelled reply was cut short: no final stop message, and the new reply was spoken
+    # instead of waiting behind it.
     assert not any(m.data.stop and m.data.context_id == "old" for m in messages)
+    assert any(m.data.audio for m in messages if m.data.context_id == "new")
 
 
 def test_sse_with_jwt(client):
     sse = client.tts.SSEClient()
-    sse.jwt_auth()
 
-    assert "x-api-key" not in sse.headers
-    messages = list(sse.send("Hello from a JWT."))
+    for _ in range(2):  # the second call stands in for refreshing an expired JWT
+        sse.jwt_auth()
+        messages = list(sse.send("Hello from a JWT."))
 
-    assert messages and all(isinstance(m, APIResponse) for m in messages)
-    assert all(isinstance(m.data, TTSResponse) for m in messages)
-
-
-def test_pronunciation_validate(client):
-    response = client.pronunciation.validate("ˈdeɪtə", key="en")
-
-    assert isinstance(response.data, dict)
+        assert "x-api-key" not in sse._send_headers
+        assert messages and all(isinstance(m.data, TTSResponse) for m in messages)

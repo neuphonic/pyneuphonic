@@ -113,19 +113,17 @@ class Voices(Endpoint):
 
         # Prepare the multipart form-data payload
         params = {
-            "voice_name": voice_name,
-            "voice_tags": voice_tags or None,
+            "voice_tags": voice_tags,
             "lang_code": lang_code,
         }
-        params = {k: v for k, v in params.items() if v is not None}
+        files = {"voice_file": open(voice_file_path, "rb")}
 
-        with open(voice_file_path, "rb") as voice_file:
-            return super().post(
-                params=params,
-                files={"voice_file": voice_file},
-                endpoint="/voices",
-                message="Failed to clone voice.",
-            )
+        return super().post(
+            params=params,
+            files=files,
+            endpoint=f"/voices?voice_name={voice_name}",
+            message="Failed to clone voice.",
+        )
 
     def update(
         self,
@@ -177,26 +175,29 @@ class Voices(Endpoint):
         if new_voice_tags:
             new_voice_tags = (", ").join(new_voice_tags)
 
-        params = {
-            "new_voice_name": new_voice_name or None,
-            "new_voice_tags": new_voice_tags or None,
-        }
-        params = {k: v for k, v in params.items() if v is not None}
-
-        def _patch(files: dict) -> httpx.Response:
-            return httpx.patch(
-                f"{self.http_url}/voices/{voice_id}",
-                params=params,
-                headers=self.headers,
-                timeout=self.timeout,
-                files=files or None,
-            )
-
+        # If voice_file is not given
         if new_voice_file_path is None:
-            response = _patch({})
+            params = {
+                "new_voice_tags": new_voice_tags,
+                "new_voice_file": new_voice_file_path,
+            }
+            files = {}
+
+        # If voice file is given
         else:
-            with open(new_voice_file_path, "rb") as new_voice_file:
-                response = _patch({"new_voice_file": new_voice_file})
+            params = {
+                "new_voice_tags": new_voice_tags,
+            }
+            files = {"new_voice_file": open(new_voice_file_path, "rb")}
+
+        # Call API
+        response = httpx.patch(
+            f"{self.http_url}/voices/{voice_id}?new_voice_name={new_voice_name}",
+            params=params,
+            headers=self.headers,
+            timeout=self.timeout,
+            files=files,
+        )
 
         # Handle response errors
         self.raise_for_status(

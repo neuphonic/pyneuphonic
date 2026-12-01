@@ -1,5 +1,5 @@
 from pydantic import BaseModel as BaseModel, field_validator, ConfigDict, Field
-from typing import List, Optional, Callable, Awaitable, Union, Literal
+from typing import List, Optional, Callable, Awaitable, Union
 from urllib.parse import urlencode
 import base64
 from enum import Enum
@@ -18,11 +18,7 @@ class BaseConfig(BaseModel):
     model_config = ConfigDict(extra="allow")
 
     def to_query_params(self) -> str:
-        """Generate a URL-encoded query string from the object, excluding None values.
-
-        Booleans are written as ``true``/``false`` and every value is percent-encoded, so
-        values containing ``&``, ``=`` or spaces can't corrupt the query string.
-        """
+        """URL-encoded query string of the non-None values; booleans as `true`/`false`."""
         params = {
             key: str(value).lower() if isinstance(value, bool) else value
             for key, value in to_dict(self).items()
@@ -117,41 +113,25 @@ class TTSConfig(BaseConfig):
 
     speed: Optional[float] = Field(
         default=1.0,
-        description=(
-            "Accepted for compatibility and ignored by the server: speech is always generated "
-            "at its natural pace. It must be a number if sent."
-        ),
+        description="Accepted for compatibility; the server ignores it.",
         examples=[1.0],
     )
 
     temperature: Optional[float] = Field(
         default=None,
-        ge=0,
-        le=5,
-        description=(
-            "Sampling temperature of the text-to-speech model. Range: 0 to 5, where 0 is "
-            "greedy. Leave unset to use the model's default."
-        ),
+        description="Sampling temperature. Unset uses the model's default.",
         examples=[0.5, 0.9],
     )
 
     top_k: Optional[int] = Field(
         default=None,
-        ge=1,
-        le=64,
-        description=(
-            "Sample from the `top_k` most likely tokens. Range: 1 to 64. Leave unset to use "
-            "the model's default."
-        ),
+        description="Sample from the `top_k` most likely tokens. Unset uses the default.",
         examples=[20, 50],
     )
 
     lang_code: str = Field(
         default="en",
-        description=(
-            "Language code for the desired language. With a `voice_id`, speech is in that "
-            "voice's own language."
-        ),
+        description="Language code for the desired language.",
         examples=["en", "es", "fr"],
     )
 
@@ -184,19 +164,13 @@ class TTSConfig(BaseConfig):
 
     timestamps: Optional[bool] = Field(
         default=None,
-        description=(
-            "WebSocket only. Return word timings (`alignment`) alongside the audio, for "
-            "highlighting text as it is spoken. SSE responses never carry word timings."
-        ),
+        description="Websocket only. Return word timings (`alignment`) with the audio.",
         examples=[True],
     )
 
-    ipa_key: Optional[Literal["es-castilian", "pt-br"]] = Field(
+    ipa_key: Optional[str] = Field(
         default=None,
-        description=(
-            "Use a regional variant's sounds for `<phoneme:...>` tags: Castilian Spanish or "
-            "Brazilian Portuguese."
-        ),
+        description="Regional variant for `<phoneme:...>` tags.",
         examples=["es-castilian", "pt-br"],
     )
 
@@ -237,22 +211,6 @@ class APIResponse(BaseModel, Generic[T]):
         ),
     )
 
-    """
-    The following fields are only set on websocket messages that carry no audio.
-    """
-    message: Optional[str] = Field(
-        default=None,
-        description=(
-            "Set when the server refuses a websocket request instead of speaking it, e.g. "
-            "unsupported `<phoneme:...>` markup or an exhausted usage allowance."
-        ),
-    )
-
-    context_id: Optional[str] = Field(
-        default=None,
-        description="The `context_id` of the refused request, if it had one.",
-    )
-
 
 class AudioBaseModel(BaseModel):
     """
@@ -283,15 +241,13 @@ class AudioBaseModel(BaseModel):
 
 
 class WordTiming(BaseModel):
-    """One word of an `Alignment`, with its timing and its position in the text you sent."""
+    """One word: its timing in ms, and `text[char_start:char_end]` in the text you sent."""
 
-    text: str = Field(description="The word, as you sent it.")
-    start_ms: float = Field(
-        description="When it starts, in ms from the start of the stream."
-    )
-    duration_ms: float = Field(description="How long it lasts, in ms.")
-    char_start: int = Field(description="Where the word starts in your text.")
-    char_end: int = Field(description="Where the word ends in your text (exclusive).")
+    text: str
+    start_ms: float
+    duration_ms: float
+    char_start: int
+    char_end: int
 
     @property
     def end_ms(self) -> float:
@@ -300,11 +256,8 @@ class WordTiming(BaseModel):
 
 class Alignment(BaseModel):
     """
-    Word timings returned on websocket messages when `TTSConfig(timestamps=True)`.
-
-    The five lists line up: index `i` of each describes the same word. Times are measured from
-    the start of the stream (they restart at zero after `<RESET>` or `<CANCEL>`), and character
-    offsets point into the text you sent, never the normalised text.
+    Word timings sent with `TTSConfig(timestamps=True)`. The lists line up by index. Times
+    restart at zero after `<RESET>`/`<CANCEL>`; offsets index the text you sent.
     """
 
     model_config = ConfigDict(populate_by_name=True, extra="allow")
@@ -323,7 +276,6 @@ class Alignment(BaseModel):
 
     @property
     def words(self) -> List[WordTiming]:
-        """The alignment as a list of `WordTiming` objects."""
         return [
             WordTiming(
                 text=text,
@@ -357,40 +309,27 @@ class TTSResponse(AudioBaseModel):
 
     stop: Optional[bool] = Field(
         default=None,
-        description=(
-            "Websocket only. True on the last message of text you ended with `<STOP>`."
-        ),
+        description="Websocket only. True on the last message after a `<STOP>`.",
     )
 
     context_id: Optional[str] = Field(
         default=None,
-        description="Websocket only. The `context_id` sent with the text this audio is for.",
+        description="Websocket only. The `context_id` sent with this audio's text.",
     )
 
     alignment: Optional[Alignment] = Field(
         default=None,
-        description=(
-            "Websocket only, with `timestamps=True`. Word timings for this message; `None` "
-            "when the message carries none or the voice has no timing data."
-        ),
+        description="Websocket only, with `timestamps=True`: this message's word timings.",
     )
 
     alignment_unavailable: Optional[str] = Field(
         default=None,
-        description=(
-            "Set (with `alignment` None) when the voice has no timing data, so you can tell "
-            '"none coming" from "not yet".'
-        ),
+        description="Why no timings will come (e.g. the voice has no timing data).",
     )
-
-    @field_validator("sampling_rate", mode="before")
-    def parse_sampling_rate(cls, v):
-        """The server echoes `sampling_rate` back as sent, which may be a string."""
-        return int(v) if isinstance(v, str) and v.isdigit() else v
 
     @field_validator("context_id", mode="before")
     def parse_context_id(cls, v):
-        """`context_id` may be sent as any JSON value; expose it as a string."""
+        """The server echoes `context_id` as sent, which may be a number."""
         return None if v is None else str(v)
 
 
@@ -429,20 +368,8 @@ class WebsocketEventHandlers(BaseModel):
 
 
 class NeuphonicError(Exception):
-    """
-    Raised (or passed to the websocket `error` handler) when the server refuses a request.
-
-    Attributes
-    ----------
-    message
-        What the server said, e.g. why `<phoneme:...>` markup was refused.
-    status_code
-        HTTP status of an SSE refusal or a refused websocket upgrade, if there was one.
-    errors
-        The SSE `errors` list, if any.
-    context_id
-        The `context_id` of the refused websocket request, if it had one.
-    """
+    """The server refused a request: `message` says why. Raised, or passed to the websocket
+    `error` handler."""
 
     def __init__(
         self,

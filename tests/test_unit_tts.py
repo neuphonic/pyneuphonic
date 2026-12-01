@@ -39,26 +39,12 @@ def test_timestamps_off_by_default():
     assert "timestamps" not in TTSConfig().to_query_params()
 
 
-@pytest.mark.parametrize(
-    "kwargs",
-    [
-        {"temperature": 5.1},
-        {"temperature": -1},
-        {"top_k": 0},
-        {"top_k": 65},
-        {"ipa_key": "fr"},
-    ],
-)
-def test_config_rejects_values_the_server_refuses(kwargs):
-    with pytest.raises(ValueError):
-        TTSConfig(**kwargs)
+def test_sampling_and_ipa_key_are_sent():
+    params = TTSConfig(
+        temperature=0.5, top_k=20, ipa_key="es-castilian"
+    ).to_query_params()
 
-
-def test_config_accepts_server_ranges():
-    config = TTSConfig(temperature=5, top_k=64, ipa_key="es-castilian")
-    params = config.to_query_params()
-
-    assert "temperature=5" in params and "top_k=64" in params
+    assert "temperature=0.5" in params and "top_k=20" in params
     assert "ipa_key=es-castilian" in params
 
 
@@ -189,32 +175,78 @@ def test_sse_timestamps_warns_and_is_not_sent(client: Neuphonic, mocker: MockerF
     assert "timestamps" not in mock_stream.call_args.kwargs["json"]
 
 
-def test_sse_jwt_auth_uses_bearer_token(client: Neuphonic, mocker: MockerFixture):
+def _jwt_response(mocker, token):
     response = mocker.Mock(is_success=True)
-    response.json.return_value = {"data": {"jwt_token": "abc.def", "expiration": 1}}
-    mocker.patch("httpx.post", return_value=response)
+    response.json.return_value = {"data": {"jwt_token": token, "expiration": 1}}
+    return response
 
+
+def test_sse_jwt_auth_uses_bearer_token_and_can_refresh(
+    client: Neuphonic, mocker: MockerFixture
+):
+    post = mocker.patch("httpx.post", return_value=_jwt_response(mocker, "jwt.1"))
+    mock_stream = _mock_stream(mocker, [])
     sse = client.tts.SSEClient()
+
     sse.jwt_auth()
+    list(sse.send("Hello."))
 
     # The server reads the JWT only when no x-api-key header is sent.
-    assert sse.headers == {"Authorization": "Bearer abc.def"}
+    assert mock_stream.call_args.kwargs["headers"] == {"Authorization": "Bearer jwt.1"}
+
+    # Once it expires, jwt_auth() authenticates with the API key again.
+    post.return_value = _jwt_response(mocker, "jwt.2")
+    sse.jwt_auth()
+    list(sse.send("Hello."))
+
+    assert post.call_args.kwargs["headers"] == {"x-api-key": client._api_key}
+    assert mock_stream.call_args.kwargs["headers"] == {"Authorization": "Bearer jwt.2"}
 
 
 @pytest.mark.asyncio
 async def test_async_sse_jwt_auth_uses_bearer_token(
     client: Neuphonic, mocker: MockerFixture
 ):
-    response = mocker.Mock(is_success=True)
-    response.json.return_value = {"data": {"jwt_token": "abc.def", "expiration": 1}}
-    mocker.patch(
-        "httpx.AsyncClient.post", new_callable=mocker.AsyncMock, return_value=response
+    post = mocker.patch(
+        "httpx.AsyncClient.post",
+        new_callable=mocker.AsyncMock,
+        return_value=_jwt_response(mocker, "jwt.1"),
     )
-
     sse = client.tts.AsyncSSEClient()
+
+    await sse.jwt_auth()
     await sse.jwt_auth()
 
-    assert sse.headers == {"Authorization": "Bearer abc.def"}
+    assert post.call_args.kwargs["headers"] == {"x-api-key": client._api_key}
+    assert sse._send_headers == {"Authorization": "Bearer jwt.1"}
+
+
+@pytest.mark.asyncio
+async def test_async_sse_error_event_closes_the_stream(
+    client: Neuphonic, mocker: MockerFixture
+):
+    closed = []
+
+    async def lines(self):
+        try:
+            yield "event: error"
+            yield 'data: {"status_code": 429, "errors": ["Connection limit exceeded."]}'
+            yield 'data: {"status_code": 200, "data": {"audio": "AAA="}}'
+        finally:
+            closed.append(True)
+
+    transport = httpx.MockTransport(lambda request: httpx.Response(200))
+    async_client = httpx.AsyncClient
+    mocker.patch("httpx.AsyncClient", lambda: async_client(transport=transport))
+    mocker.patch("httpx.Response.aiter_lines", lines)
+
+    with pytest.raises(NeuphonicError) as error:
+        async for _ in client.tts.AsyncSSEClient().send("Hello."):
+            pass
+
+    assert error.value.status_code == 429
+    # Closed now, not left for the garbage collector after the event loop has gone.
+    assert closed == [True]
 
 
 # --- websocket ----------------------------------------------------------------------------
@@ -363,6 +395,45 @@ async def test_websocket_close_before_open_is_safe(client: Neuphonic):
     await client.tts.AsyncWebsocketClient().close()
 
 
+@pytest.mark.asyncio
+async def test_websocket_receive_raises_once_server_closes(
+    client: Neuphonic, mocker: MockerFixture
+):
+    audio = json.dumps({"data": {"audio": "AAA=", "stop": True}})
+    ws, socket = await _open(client, mocker, incoming=[audio])
+    await ws.open()
+
+    assert (await asyncio.wait_for(ws.receive(), 1)).data.stop is True
+
+    # The server closed the connection: raise, rather than wait forever.
+    for _ in range(2):
+        with pytest.raises(ConnectionError):
+            await asyncio.wait_for(ws.receive(), 1)
+
+
+@pytest.mark.asyncio
+async def test_websocket_open_twice_closes_the_first_socket(
+    client: Neuphonic, mocker: MockerFixture
+):
+    class OpenSocket(FakeSocket):
+        async def __anext__(self):
+            await asyncio.Event().wait()  # the server never closes it
+
+    first, second = OpenSocket([]), OpenSocket([])
+    mocker.patch(
+        "websockets.connect", new_callable=mocker.AsyncMock, side_effect=[first, second]
+    )
+    ws = client.tts.AsyncWebsocketClient()
+
+    await ws.open()
+    await ws.open()
+    await asyncio.sleep(0)
+
+    assert first.closed == 1 and second.closed == 0
+    await ws.close()
+    assert second.closed == 1
+
+
 # --- audio --------------------------------------------------------------------------------
 
 
@@ -381,39 +452,3 @@ def test_save_audio_skips_frames_without_audio():
 
         with wave.open(path) as wav_file:
             assert wav_file.getnframes() == 1
-
-
-# --- pronunciation ------------------------------------------------------------------------
-
-
-def test_pronunciation_validate_and_suggest(client: Neuphonic, mocker: MockerFixture):
-    response = mocker.Mock(is_success=True)
-    response.json.return_value = {"ok": True}
-    post = mocker.patch("httpx.post", return_value=response)
-
-    assert client.pronunciation.validate("ˈdeɪtə").data == {"ok": True}
-    assert post.call_args.kwargs["json"] == {"key": "en", "ipa": "ˈdeɪtə"}
-    assert post.call_args.args[0] == f"{client.pronunciation.http_url}/ipa/validate"
-
-    client.pronunciation.suggest("data", text="Please welcome data.", limit=3)
-    assert post.call_args.args[0].endswith("/ipa/suggest")
-    assert post.call_args.kwargs["json"] == {
-        "word": "data",
-        "text": "Please welcome data.",
-        "key": "en",
-        "limit": 3,
-    }
-
-    with pytest.raises(ValueError):
-        client.pronunciation.validate()
-
-
-def test_pronunciation_errors_raise(client: Neuphonic, mocker: MockerFixture):
-    request = httpx.Request("POST", "https://api.neuphonic.com/ipa/suggest")
-    mocker.patch(
-        "httpx.post",
-        return_value=httpx.Response(503, text="unavailable", request=request),
-    )
-
-    with pytest.raises(httpx.HTTPStatusError):
-        client.pronunciation.suggest("data")

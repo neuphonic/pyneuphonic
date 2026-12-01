@@ -6,7 +6,6 @@ from pyneuphonic._sse import SSEClient, AsyncSSEClient
 from pyneuphonic._endpoint import Endpoint
 from pyneuphonic._websocket import AsyncTTSWebsocketClient
 from pyneuphonic._agents import Agents
-from pyneuphonic._pronunciation import Pronunciation
 
 
 class Neuphonic:
@@ -47,9 +46,6 @@ class Neuphonic:
         self.voices = Voices(api_key=self._api_key, base_url=self._base_url)
         self.tts = TTS(api_key=self._api_key, base_url=self._base_url)
         self.agents = Agents(api_key=self._api_key, base_url=self._base_url)
-        self.pronunciation = Pronunciation(
-            api_key=self._api_key, base_url=self._base_url
-        )
 
 
 class TTS(Endpoint):

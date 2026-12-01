@@ -218,14 +218,6 @@ Korean; use the phonemes of the language you are synthesising, or the request is
 [Errors](#errors)). For Castilian Spanish or Brazilian Portuguese, set
 `TTSConfig(ipa_key='es-castilian')` or `TTSConfig(ipa_key='pt-br')`.
 
-To find or check IPA for a word:
-
-```python
-client.pronunciation.suggest('data', text='Please welcome data, our guest.').data
-client.pronunciation.validate('ˈdeɪtə', key='en').data
-client.pronunciation.inventory().data['languages']['en']  # every symbol the model can say
-```
-
 ### Inline Pauses
 Insert silence with `<pause:500ms>`, `<pause:2s>` or `<break time="500ms"/>`, or build the tag
 with `pyneuphonic.pause`. Pauses are billed at 1 character per started second of silence.
@@ -266,6 +258,9 @@ If the server refuses a request, the SDK raises (or passes to your error handler
 - On an open websocket, a refused request (such as unsupported `<phoneme:...>` markup) goes to
   the `WebsocketEvents.ERROR` handler, or is raised by `ws.receive()` if no handler is set.
 - The SSE clients raise it for an `error` event.
+
+Once a websocket has closed and its messages have been read, `ws.receive()` raises
+`ConnectionError` instead of waiting forever.
 
 ```python
 from pyneuphonic import NeuphonicError, WebsocketEvents
@@ -475,3 +470,12 @@ Neuphonic agents support multiple languages, allowing you to create conversation
 - **Example Implementation**: Check out the [Spanish agent example](./examples/agents/multilingual_agent.py) to see multilingual capabilities in action
 
 Creating a multilingual agent is as simple as specifying the `lang_code` and appropriate `voice_id` when instantiating your `Agent`.
+
+## Running the Tests
+```bash
+poetry run pytest --ignore=tests/deprecated            # unit tests; e2e tests are skipped
+
+# e2e tests open real connections, so they only run when asked for (QA or a local stack):
+NEUPHONIC_E2E=1 NEUPHONIC_API_KEY=<qa key> NEUPHONIC_API_URL=qa.api.neuphonic.com \
+  poetry run pytest --ignore=tests/deprecated
+```

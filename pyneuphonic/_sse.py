@@ -1,6 +1,7 @@
 import httpx
 import json
 import warnings
+from contextlib import aclosing
 from typing import Generator, AsyncGenerator, Optional, Union
 from pyneuphonic._endpoint import Endpoint
 from pyneuphonic.models import (
@@ -15,18 +16,12 @@ from pyneuphonic.models import (
 class SSEClientBase(Endpoint):
     """Contains shared functions used by both the SSEClient and the AsyncSSE Client."""
 
+    _jwt: Optional[str] = None
+
     def _parse_message(self, message: str) -> Optional[APIResponse[TTSResponse]]:
         """
-        Parse each line of the server's event stream and return it as an APIResponse object.
-
-        The lines will either be:
-        - `event: message` or `event: error`, which are skipped
-        - `data: { "status_code": 200, "data": {"audio": ... } }`
-
-        Raises
-        ------
-        NeuphonicError
-            If the server sent an error event.
+        Parse one line of the event stream: `data: {...}` lines become an APIResponse, others
+        (`event: ...`, blank) return None. Raises NeuphonicError on an error event.
         """
         message = message.strip()
 
@@ -60,8 +55,7 @@ class SSEClientBase(Endpoint):
 
         if tts_config.timestamps:
             warnings.warn(
-                "`timestamps` is only supported on the websocket client; SSE responses "
-                "never carry word timings. Use `client.tts.AsyncWebsocketClient()` instead.",
+                "`timestamps` only works on the websocket client; SSE ignores it.",
                 stacklevel=3,
             )
 
@@ -72,13 +66,15 @@ class SSEClientBase(Endpoint):
         body.pop("timestamps", None)
         return body
 
-    def _use_jwt(self, response_json: dict) -> None:
-        """Send the JWT instead of the API key on later requests: the server only reads the
-        `Authorization` header when no `x-api-key` header is present."""
-        jwt_token = response_json["data"]["jwt_token"]
+    @property
+    def _send_headers(self) -> dict:
+        """The JWT after `jwt_auth()`, else the API key. The server ignores `Authorization`
+        whenever `x-api-key` is sent, so never both. `self.headers` keeps the API key, so
+        `jwt_auth()` can be called again once the JWT expires."""
+        if self._jwt is None:
+            return self.headers
 
-        self.headers.pop("x-api-key", None)
-        self.headers["Authorization"] = f"Bearer {jwt_token}"
+        return {"Authorization": f"Bearer {self._jwt}"}
 
 
 class SSEClient(SSEClientBase):
@@ -88,7 +84,8 @@ class SSEClient(SSEClientBase):
 
         This method sends a POST request to the server's authentication endpoint to exchange the
         API key for a JWT token.
-        The token is then added to the headers for subsequent requests.
+        The token is then used for subsequent `send` calls. It expires (after an hour by
+        default): call `jwt_auth()` again to get a new one.
         Using JWT auth for subsequent requests speeds up the time to first audio byte when using
         the SSEClient.send method.
         Using JWT auth is recommended for situations where latency is a priority.
@@ -105,7 +102,7 @@ class SSEClient(SSEClientBase):
             message="Failed to authenticate for a JWT.",
         )
 
-        self._use_jwt(response.model_dump())
+        self._jwt = response.data["jwt_token"]
 
     def send(
         self,
@@ -136,7 +133,7 @@ class SSEClient(SSEClientBase):
         with httpx.stream(
             method="POST",
             url=f"{self.http_url}/sse/speak/{tts_config.lang_code}",
-            headers=self.headers,
+            headers=self._send_headers,
             json=self._body(text, tts_config),
             timeout=timeout,
         ) as response:
@@ -159,7 +156,7 @@ class AsyncSSEClient(SSEClientBase):
                 message="Failed to authenticate for a JWT.",
             )
 
-            self._use_jwt(response.json())
+            self._jwt = response.json()["data"]["jwt_token"]
 
     async def send(
         self,
@@ -173,12 +170,15 @@ class AsyncSSEClient(SSEClientBase):
             async with client.stream(
                 method="POST",
                 url=f"{self.http_url}/sse/speak/{tts_config.lang_code}",
-                headers=self.headers,
+                headers=self._send_headers,
                 json=self._body(text, tts_config),
                 timeout=timeout,
             ) as response:
-                async for message in response.aiter_lines():
-                    parsed_message = self._parse_message(message)
+                # Close httpx's line iterator even when an error event is raised mid-stream,
+                # or it is finalised after the event loop has gone ("Task was destroyed").
+                async with aclosing(response.aiter_lines()) as lines:
+                    async for message in lines:
+                        parsed_message = self._parse_message(message)
 
-                    if parsed_message is not None:
-                        yield parsed_message
+                        if parsed_message is not None:
+                            yield parsed_message

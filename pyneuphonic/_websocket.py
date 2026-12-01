@@ -25,6 +25,9 @@ from pydantic import BaseModel
 
 logger = logging.getLogger("pyneuphonic")
 
+_CLOSED = object()
+"""Queued when the connection ends, so `receive()` raises instead of waiting forever."""
+
 
 class AsyncWebsocketBase(Endpoint, ABC):
     """
@@ -118,6 +121,11 @@ class AsyncWebsocketBase(Endpoint, ABC):
         config : Union[BaseConfig, dict]
             Configuration for the websocket connection.
         """
+        if not self._closed:
+            await self.close()
+
+        self.message_queue = asyncio.Queue()
+
         try:
             self._ws = await websockets.connect(
                 self.url(config),
@@ -125,7 +133,6 @@ class AsyncWebsocketBase(Endpoint, ABC):
                 additional_headers=self.headers,
             )
         except InvalidStatus as exce:
-            # The server refused the upgrade: bad key, connection limit, unknown voice...
             status = exce.response.status_code
             reason = (exce.response.body or b"").decode(errors="replace").strip()
             raise NeuphonicError(
@@ -149,12 +156,9 @@ class AsyncWebsocketBase(Endpoint, ABC):
 
     async def _receive(self):
         """
-        Receive messages from the websocket and handle them. This is created and launched as an
-        async task when when self.open is called.
-
-        Messages with audio go to the `message` handler, or the queue read by `receive`. A message
-        refusing a request (it carries `message` and no `data`) is turned into a `NeuphonicError`
-        and passed to the `error` handler, or raised by `receive`.
+        Run as a task from `open`. Messages go to the `message` handler or the `receive` queue;
+        a refusal (`message` and no `data`) becomes a NeuphonicError for the `error` handler or
+        `receive`.
         """
         try:
             async for message in self._ws:
@@ -189,6 +193,8 @@ class AsyncWebsocketBase(Endpoint, ABC):
         except Exception as e:
             await self._handle_error(e)
         finally:
+            self.message_queue.put_nowait(_CLOSED)
+
             if self.event_handlers.close:
                 await self.event_handlers.close()
 
@@ -237,10 +243,15 @@ class AsyncWebsocketBase(Endpoint, ABC):
         Raises
         ------
         NeuphonicError
-            If the server refused a request (e.g. unsupported markup) and no `error` handler is
-            set.
+            If the server refused a request and no `error` handler is set.
+        ConnectionError
+            If the connection has closed and every message has been received.
         """
         message = await self.message_queue.get()
+
+        if message is _CLOSED:
+            self.message_queue.put_nowait(_CLOSED)
+            raise ConnectionError("The websocket connection is closed.")
 
         if isinstance(message, Exception):
             raise message
@@ -248,10 +259,7 @@ class AsyncWebsocketBase(Endpoint, ABC):
         return message
 
     async def close(self):
-        """
-        Close the websocket connection and cancel all tasks. Safe to call more than once, and from
-        inside an event handler.
-        """
+        """Close the connection and cancel its tasks. Safe to call more than once."""
         if self._closed:
             return
 
@@ -305,13 +313,8 @@ class AsyncTTSWebsocketClient(AsyncWebsocketBase):
 
     async def open(self, tts_config: Union[TTSConfig, dict] = TTSConfig()):
         """
-        See AsyncWebsocketClientBase.open
-
-        Raises
-        ------
-        NeuphonicError
-            If the server refuses the connection, e.g. an invalid API key (403), the
-            organisation's connection limit, or an unknown `voice_id`.
+        See AsyncWebsocketClientBase.open. Raises NeuphonicError if the server refuses the
+        connection (e.g. invalid API key, connection limit, unknown `voice_id`).
         """
         await super().open(tts_config)
 
@@ -329,11 +332,9 @@ class AsyncTTSWebsocketClient(AsyncWebsocketBase):
         message : Union[str, dict]
             The text to send, or a dict such as ``{"text": "...", "context_id": "1"}``.
         autocomplete : bool, optional
-            Whether to follow the text with a `<STOP>`, so everything sent so far is spoken. By
-            default False.
+            Follow the text with `<STOP>`, so everything sent so far is spoken.
         context_id : Optional[str], optional
-            An ID returned on every audio message for this text, so you can match audio to the
-            request it came from (or skip audio of a request you cancelled).
+            Returned on every audio message for this text, to match audio to its request.
         """
         if context_id is not None:
             if isinstance(message, str):
@@ -346,10 +347,7 @@ class AsyncTTSWebsocketClient(AsyncWebsocketBase):
             await self.complete(context_id=context_id)
 
     async def complete(self, context_id: Optional[str] = None):
-        """
-        Send a completion signal '<STOP>' through the TTS websocket, so the server speaks
-        everything sent so far.
-        """
+        """Send `<STOP>`, so the server speaks everything sent so far."""
         message = {"text": f" {STOP}"}
 
         if context_id is not None:
@@ -358,28 +356,17 @@ class AsyncTTSWebsocketClient(AsyncWebsocketBase):
         await super().send(message)
 
     async def reset(self, context_id: Optional[str] = None):
-        """
-        Send `<RESET>`: speak everything sent so far, then start a fresh utterance. The next
-        text carries no prosody over, and its word timings start again from zero.
-
-        Parameters
-        ----------
-        context_id : Optional[str], optional
-            The `context_id` for the held-back end of the text sent before the reset.
-        """
+        """Send `<RESET>`: speak what was sent so far, then start a fresh utterance whose word
+        timings start again from zero."""
         await super().send(
             RESET if context_id is None else {"text": RESET, "context_id": context_id}
         )
 
     async def cancel(self):
         """
-        Send `<CANCEL>`: drop text not yet spoken and stop audio still being generated. The next
-        text starts a fresh utterance.
-
-        Audio sent before the server handled the cancel can still arrive, and a cancelled
-        utterance gets no final message with `stop=True`, so skip audio whose `context_id` is
-        not the current one and stop your own playback (e.g. `AsyncAudioPlayer.stop_playback`).
-        Text that is cancelled is still billed.
+        Send `<CANCEL>`: drop unspoken text and stop generating. Audio already in flight can
+        still arrive and a cancelled utterance gets no `stop=True` message, so skip audio whose
+        `context_id` isn't the current one. Cancelled text is still billed.
         """
         await super().send(CANCEL)
 
