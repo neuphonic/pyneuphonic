@@ -6,6 +6,7 @@ from pyneuphonic._sse import SSEClient, AsyncSSEClient
 from pyneuphonic._endpoint import Endpoint
 from pyneuphonic._websocket import AsyncTTSWebsocketClient
 from pyneuphonic._agents import Agents
+from pyneuphonic._pronunciation import Pronunciation
 
 
 class Neuphonic:
@@ -23,7 +24,7 @@ class Neuphonic:
         Parameters
         ----------
         api_key
-            Your API key. Generate this on https://beta.neuphonic.com. If this is not passed in,
+            Your API key. Generate this on https://app.neuphonic.com. If this is not passed in,
             it needs to be set in your environment and retrievable via `os.getenv('NEUPHONIC_API_KEY')`
         base_url : Optional[str], optional
             The base url pointing to which regional deployment to use. If this is not passed on
@@ -46,6 +47,9 @@ class Neuphonic:
         self.voices = Voices(api_key=self._api_key, base_url=self._base_url)
         self.tts = TTS(api_key=self._api_key, base_url=self._base_url)
         self.agents = Agents(api_key=self._api_key, base_url=self._base_url)
+        self.pronunciation = Pronunciation(
+            api_key=self._api_key, base_url=self._base_url
+        )
 
 
 class TTS(Endpoint):

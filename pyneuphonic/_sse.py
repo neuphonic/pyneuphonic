@@ -1,8 +1,15 @@
 import httpx
 import json
+import warnings
 from typing import Generator, AsyncGenerator, Optional, Union
 from pyneuphonic._endpoint import Endpoint
-from pyneuphonic.models import TTSConfig, APIResponse, TTSResponse, to_dict
+from pyneuphonic.models import (
+    TTSConfig,
+    APIResponse,
+    TTSResponse,
+    NeuphonicError,
+    to_dict,
+)
 
 
 class SSEClientBase(Endpoint):
@@ -10,27 +17,68 @@ class SSEClientBase(Endpoint):
 
     def _parse_message(self, message: str) -> Optional[APIResponse[TTSResponse]]:
         """
-        Parse each response from the server and return it as an APIResponse object.
+        Parse each line of the server's event stream and return it as an APIResponse object.
 
-        The message will either be:
-        - `event: error`
-        - `event: message`
+        The lines will either be:
+        - `event: message` or `event: error`, which are skipped
         - `data: { "status_code": 200, "data": {"audio": ... } }`
+
+        Raises
+        ------
+        NeuphonicError
+            If the server sent an error event.
         """
         message = message.strip()
 
-        if not message or "data" not in message:
+        if not message.startswith("data:"):
             return None
 
-        _, value = message.split(": ", 1)
+        value = message[len("data:") :].strip()
+
+        if not value:
+            return None
+
         message = APIResponse[TTSResponse](**json.loads(value))
 
-        if message.errors is not None:
-            raise Exception(
-                f"Status {message.status_code} error received: {message.errors}."
+        if message.errors is not None or (
+            message.status_code is not None and message.status_code >= 400
+        ):
+            errors = message.errors or []
+            raise NeuphonicError(
+                f"Status {message.status_code} error received: {errors}.",
+                status_code=message.status_code,
+                errors=errors,
             )
 
         return message
+
+    def _prepare(self, text: str, tts_config: Union[TTSConfig, dict]) -> TTSConfig:
+        if not isinstance(tts_config, TTSConfig):
+            tts_config = TTSConfig(**tts_config)
+
+        assert isinstance(text, str), "`text` should be an instance of type `str`."
+
+        if tts_config.timestamps:
+            warnings.warn(
+                "`timestamps` is only supported on the websocket client; SSE responses "
+                "never carry word timings. Use `client.tts.AsyncWebsocketClient()` instead.",
+                stacklevel=3,
+            )
+
+        return tts_config
+
+    def _body(self, text: str, tts_config: TTSConfig) -> dict:
+        body = {"text": text, **to_dict(tts_config)}
+        body.pop("timestamps", None)
+        return body
+
+    def _use_jwt(self, response_json: dict) -> None:
+        """Send the JWT instead of the API key on later requests: the server only reads the
+        `Authorization` header when no `x-api-key` header is present."""
+        jwt_token = response_json["data"]["jwt_token"]
+
+        self.headers.pop("x-api-key", None)
+        self.headers["Authorization"] = f"Bearer {jwt_token}"
 
 
 class SSEClient(SSEClientBase):
@@ -57,9 +105,7 @@ class SSEClient(SSEClientBase):
             message="Failed to authenticate for a JWT.",
         )
 
-        jwt_token = response.json()["data"]["jwt_token"]
-
-        self.headers["Authorization"] = f"Bearer: {jwt_token}"
+        self._use_jwt(response.model_dump())
 
     def send(
         self,
@@ -85,16 +131,13 @@ class SSEClient(SSEClientBase):
         Generator[APIResponse[TTSResponse], None, None]
             A generator yielding APIResponse messages.
         """
-        if not isinstance(tts_config, TTSConfig):
-            tts_config = TTSConfig(**tts_config)
-
-        assert isinstance(text, str), "`text` should be an instance of type `str`."
+        tts_config = self._prepare(text, tts_config)
 
         with httpx.stream(
             method="POST",
             url=f"{self.http_url}/sse/speak/{tts_config.lang_code}",
             headers=self.headers,
-            json={"text": text, **to_dict(tts_config)},
+            json=self._body(text, tts_config),
             timeout=timeout,
         ) as response:
             for message in response.iter_lines():
@@ -116,8 +159,7 @@ class AsyncSSEClient(SSEClientBase):
                 message="Failed to authenticate for a JWT.",
             )
 
-            jwt_token = response.json()["data"]["jwt_token"]
-            self.headers["Authorization"] = f"Bearer: {jwt_token}"
+            self._use_jwt(response.json())
 
     async def send(
         self,
@@ -125,17 +167,14 @@ class AsyncSSEClient(SSEClientBase):
         tts_config: Union[TTSConfig, dict] = TTSConfig(),
         timeout: float = 20,
     ) -> AsyncGenerator[APIResponse[TTSResponse], None]:
-        if not isinstance(tts_config, TTSConfig):
-            tts_config = TTSConfig(**tts_config)
-
-        assert isinstance(text, str), "`text` should be an instance of type `str`."
+        tts_config = self._prepare(text, tts_config)
 
         async with httpx.AsyncClient() as client:
             async with client.stream(
                 method="POST",
                 url=f"{self.http_url}/sse/speak/{tts_config.lang_code}",
                 headers=self.headers,
-                json={"text": text, **to_dict(tts_config)},
+                json=self._body(text, tts_config),
                 timeout=timeout,
             ) as response:
                 async for message in response.aiter_lines():
