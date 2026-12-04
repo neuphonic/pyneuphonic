@@ -117,18 +117,6 @@ class TTSConfig(BaseConfig):
         examples=[1.0],
     )
 
-    temperature: Optional[float] = Field(
-        default=None,
-        description="Sampling temperature. Unset uses the model's default.",
-        examples=[0.5, 0.9],
-    )
-
-    top_k: Optional[int] = Field(
-        default=None,
-        description="Sample from the `top_k` most likely tokens. Unset uses the default.",
-        examples=[20, 50],
-    )
-
     lang_code: str = Field(
         default="en",
         description="Language code for the desired language.",

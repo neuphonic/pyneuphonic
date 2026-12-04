@@ -71,8 +71,6 @@ in the docs.
 | `encoding` | `str` | `'pcm_linear'` or `'pcm_mulaw'`. **Default**: `'pcm_linear'` |
 | `timestamps` | `bool` | Websocket only: return word timings with the audio. See [Word Timings](#word-timings). **Default**: off |
 | `ipa_key` | `str` | `'es-castilian'` or `'pt-br'`: use that variant's sounds for `<phoneme:...>` tags. See [Pronunciation](#pronunciation) |
-| `temperature` | `float` | Sampling temperature, `0` to `5` (`0` is greedy). **Default**: the model's own |
-| `top_k` | `int` | Sample from the `top_k` most likely tokens, `1` to `64`. **Default**: the model's own |
 | `speed` | `float` | Accepted for compatibility and ignored: speech is generated at its natural pace |
 
 ### SSE (Server Side Events)

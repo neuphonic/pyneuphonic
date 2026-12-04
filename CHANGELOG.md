@@ -5,7 +5,7 @@
 ### Added
 - `TTSConfig(timestamps=True)`: word timings on websocket messages (`message.data.alignment`).
 - `phoneme()` and `pause()` helpers for `<phoneme:...>` and `<pause:...>` markup, and
-  `TTSConfig(ipa_key=...)`, `temperature` and `top_k`.
+  `TTSConfig(ipa_key=...)`.
 - Websocket `context_id`, `reset()` (`<RESET>`) and `cancel()` (`<CANCEL>`); `stop` and
   `context_id` on responses.
 - `NeuphonicError`, raised whenever the server refuses a request.

@@ -40,13 +40,12 @@ def test_timestamps_off_by_default():
     assert "timestamps" not in TTSConfig().to_query_params()
 
 
-def test_sampling_and_ipa_key_are_sent():
-    params = TTSConfig(
-        temperature=0.5, top_k=20, ipa_key="es-castilian"
-    ).to_query_params()
+def test_ipa_key_and_undeclared_params_are_sent():
+    # Undeclared keyword arguments are still sent, so callers passing extra server params
+    # keep working.
+    params = TTSConfig(ipa_key="es-castilian", extra_param=5).to_query_params()
 
-    assert "temperature=0.5" in params and "top_k=20" in params
-    assert "ipa_key=es-castilian" in params
+    assert "ipa_key=es-castilian" in params and "extra_param=5" in params
 
 
 # --- responses ----------------------------------------------------------------------------
