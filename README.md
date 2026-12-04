@@ -50,7 +50,7 @@ To use these utilities, please also `pip install pyaudio`.
 > `brew install portaudio`.
 
 ### API Key
-Get your API key from the [Neuphonic website](https://beta.neuphonic.com) and set it in your
+Get your API key from the [Neuphonic website](https://app.neuphonic.com) and set it in your
 environment, for example:
 ```bash
 export NEUPHONIC_API_KEY=<YOUR API KEY HERE>
@@ -59,26 +59,19 @@ export NEUPHONIC_API_KEY=<YOUR API KEY HERE>
 ## Speech Generation
 
 ### Configure the Text-to-Speech Synthesis
-To configure the TTS settings, modify the TTSConfig model.
-The following parameters are examples of parameters which can be adjusted. Ensure that the selected combination of model, language, and voice is valid. For details on supported combinations, refer to the [Models](https://docs.neuphonic.com/resources/models) and [Voices](https://docs.neuphonic.com/resources/voices) pages.
+To configure the TTS settings, modify the `TTSConfig` model. These match the
+[Text-to-Speech Configuration](https://docs.neuphonic.com/build-group/text-to-speech#text-to-speech-configuration)
+in the docs.
 
-- **`lang_code`**
-  Language code for the desired language.
-
-  **Default**: `'en'` **Examples**: `'en'`, `'es'`, `'de'`, `'nl'`
-
-- **`voice`**
-  The voice ID for the desired voice. Ensure this voice ID is available for the selected model and language.
-
-  **Default**: `None` **Examples**: `'8e9c4bc8-3979-48ab-8626-df53befc2090'`
-
-- **`speed`**
-  Playback speed of the audio.
-
-  **Default**: `1.0`
-  **Examples**: `0.7`, `1.0`, `1.5`
-
-View the [TTSConfig](https://github.com/neuphonic/pyneuphonic/blob/main/pyneuphonic/models.py) object to see all valid options.
+| Parameter | Type | Description |
+|---|---|---|
+| `lang_code` | `str` | Language code, e.g. `'en'`, `'es'`, `'zh'`. With a `voice_id`, speech is in that voice's own language. **Default**: `'en'` |
+| `voice_id` | `str` | The voice to use. `client.voices.list()` lists them. **Default**: the language's default voice |
+| `sampling_rate` | `int` | `8000`, `16000`, `22050` or `24000`. **Default**: `24000` |
+| `encoding` | `str` | `'pcm_linear'` or `'pcm_mulaw'`. **Default**: `'pcm_linear'` |
+| `timestamps` | `bool` | Websocket only: return word timings with the audio. See [Word Timings](#word-timings). **Default**: off |
+| `ipa_key` | `str` | `'es-castilian'` or `'pt-br'`: use that variant's sounds for `<phoneme:...>` tags. See [Pronunciation](#pronunciation) |
+| `speed` | `float` | Accepted for compatibility and ignored: speech is generated at its natural pace |
 
 ### SSE (Server Side Events)
 ```python
@@ -92,7 +85,6 @@ sse = client.tts.SSEClient()
 
 # View the TTSConfig object to see all valid options
 tts_config = TTSConfig(
-    speed=1.05,
     lang_code='en',
     voice_id='e564ba7e-aa8d-46a2-96a8-8dffedade48f'  # use client.voices.list() to view all voice ids
 )
@@ -117,8 +109,8 @@ async def main():
 
     sse = client.tts.AsyncSSEClient()
 
-    # Set the desired configurations: playback speed and voice
-    tts_config = TTSConfig(speed=1.05, lang_code='en', voice_id=None)
+    # Set the desired configuration: language and voice
+    tts_config = TTSConfig(lang_code='en', voice_id=None)
 
     async with AsyncAudioPlayer() as player:
         response = sse.send('Hello, world!', tts_config=tts_config)
@@ -172,6 +164,114 @@ async def main():
 asyncio.run(main())
 ```
 
+### Word Timings
+Set `timestamps=True` on the websocket to get the start time and length of every word with the
+audio, e.g. to highlight text as it is spoken. SSE responses never carry word timings.
+
+```python
+from pyneuphonic import Neuphonic, TTSConfig
+import asyncio
+
+async def main():
+    client = Neuphonic()
+    ws = client.tts.AsyncWebsocketClient()
+    await ws.open(TTSConfig(timestamps=True))
+
+    text = 'The lens costs $42 today.'
+    await ws.send(text, autocomplete=True)
+
+    while True:
+        message = await ws.receive()
+        if message.data.alignment:
+            for word in message.data.alignment.words:
+                print(f'{word.start_ms:>6.0f}ms {text[word.char_start:word.char_end]!r}')
+        if message.data.stop:
+            break
+
+    await ws.close()
+
+asyncio.run(main())
+```
+
+Each `word` has `text`, `start_ms`, `duration_ms`, `end_ms`, `char_start` and `char_end`. Times
+are measured from the start of the stream, and offsets point into the text you sent (all of it
+joined, if you send in several pieces, e.g. streamed LLM tokens): `$42` comes back as one word
+spanning its whole read-out. Both restart at zero after `reset()` or `cancel()`. Voices without timing data return
+`alignment=None` with `alignment_unavailable` saying why. The raw arrays are on
+`message.data.alignment` (`units`, `unit_start_times_ms`, `unit_durations_ms`,
+`char_start_offsets`, `char_end_offsets`).
+
+### Pronunciation
+To say a word exactly as you want, wrap its IPA in a `<phoneme:...>` tag. `pyneuphonic.phoneme`
+builds the tag for you:
+
+```python
+from pyneuphonic import phoneme
+
+text = f'Please welcome {phoneme("ˈdeɪtə")}, our guest.'
+# 'Please welcome <phoneme:ˈdeɪtə>, our guest.'
+```
+
+Tags work in English, German, Dutch, French, Italian, Spanish, Portuguese, Russian, Hindi and
+Korean; use the phonemes of the language you are synthesising, or the request is refused (see
+[Errors](#errors)). For Castilian Spanish or Brazilian Portuguese, set
+`TTSConfig(ipa_key='es-castilian')` or `TTSConfig(ipa_key='pt-br')`.
+
+### Inline Pauses
+Insert silence with `<pause:500ms>`, `<pause:2s>` or `<break time="500ms"/>`, or build the tag
+with `pyneuphonic.pause`. Pauses are billed at 1 character per started second of silence.
+
+```python
+from pyneuphonic import pause
+
+text = f'Welcome to Neuphonic. {pause(1, "s")} Your audio is being generated.'
+```
+
+### Context IDs, Resetting and Cancelling
+On the websocket, tag text with a `context_id` and every audio message for it carries the same
+ID back on `message.data.context_id`. `message.data.stop` is `True` on the last message of text
+ended with `<STOP>`.
+
+```python
+await ws.send('Here is a long answer about our opening hours.', autocomplete=True, context_id='reply-1')
+
+# Barge-in: stop generating, stop playback, and speak the new reply.
+await ws.cancel()            # sends <CANCEL>
+await player.stop_playback()
+await ws.send('Sure, go ahead.', autocomplete=True, context_id='reply-2')
+```
+
+- `await ws.reset()` sends `<RESET>`: what you have sent is spoken in full, then the next text
+  starts a fresh utterance, with no prosody carried over and word timings restarting at zero.
+- `await ws.cancel()` sends `<CANCEL>`: unspoken text is dropped and audio still being generated
+  stops. Audio already in flight can still arrive and a cancelled reply gets no `stop` message, so
+  play only messages whose `context_id` is the current one. Cancelled text is still billed.
+
+### Errors
+If the server refuses a request, the SDK raises (or passes to your error handler) a
+`pyneuphonic.NeuphonicError` with the server's `message` and, where there is one, a
+`status_code`:
+
+- `ws.open()` raises it when the connection is refused, e.g. an invalid API key, your plan's
+  connection limit, or an unknown `voice_id`.
+- On an open websocket, a refused request (such as unsupported `<phoneme:...>` markup) goes to
+  the `WebsocketEvents.ERROR` handler, or is raised by `ws.receive()` if no handler is set. The
+  server then closes the connection, so open a new one to continue.
+- The SSE clients raise it for an `error` event.
+
+Once a websocket has closed, `ws.send()` raises `ConnectionError`, and so does `ws.receive()`
+after the messages already received have been read (instead of waiting forever).
+
+```python
+from pyneuphonic import NeuphonicError, WebsocketEvents
+
+async def on_error(error: Exception):
+    if isinstance(error, NeuphonicError):
+        print(f'Refused ({error.context_id}): {error.message}')
+
+ws.on(WebsocketEvents.ERROR, on_error)
+```
+
 ## Saving Audio
 To save the audio to a file, you can use the `save_audio` function from the `pyneuphonic` package to save the audio from responses from the synchronous SSE client.
 
@@ -189,7 +289,7 @@ The `save_audio` function takes in two arguments: the response from the TTS serv
 For async responses, you can use the `async_save_audio` function.
 
 ```python
-from pyneuphonic.player import async_save_audio
+from pyneuphonic import async_save_audio
 
 ...
 
@@ -366,7 +466,16 @@ response.data
 ### Multilingual Agents
 Neuphonic agents support multiple languages, allowing you to create conversational AI in your preferred language:
 
-- **Available Languages**: For a comprehensive list of supported languages, visit our [Official Documentation - Languages](https://docs.neuphonic.com/resources/languages)
+- **Available Languages**: For a comprehensive list of supported languages, visit our [Official Documentation - Languages](https://docs.neuphonic.com/build-group/languages)
 - **Example Implementation**: Check out the [Spanish agent example](./examples/agents/multilingual_agent.py) to see multilingual capabilities in action
 
 Creating a multilingual agent is as simple as specifying the `lang_code` and appropriate `voice_id` when instantiating your `Agent`.
+
+## Running the Tests
+```bash
+poetry run pytest --ignore=tests/deprecated            # unit tests; e2e tests are skipped
+
+# e2e tests open real connections, so they only run when asked for (QA or a local stack):
+NEUPHONIC_E2E=1 NEUPHONIC_API_KEY=<qa key> NEUPHONIC_API_URL=qa.api.neuphonic.com \
+  poetry run pytest --ignore=tests/deprecated
+```

@@ -35,8 +35,8 @@ async def test_sse_async(client):
 
 
 @pytest.mark.asyncio
-async def test_websocket_async(client):
-    ws = client.tts.AsyncWebsocketClient()
+async def test_websocket_async(ws_client):
+    ws = ws_client.tts.AsyncWebsocketClient()
 
     on_open_called = False
     message_count = 0

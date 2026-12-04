@@ -9,10 +9,10 @@ from pyneuphonic.models import APIResponse, TTSResponse, to_dict
 
 
 def test_tts_config():
-    tts_config = TTSConfig(temperature=0.8)
+    tts_config = TTSConfig(sampling_rate=16000)
     query_param_string = tts_config.to_query_params()
 
-    assert "temperature=0.8" in query_param_string
+    assert "sampling_rate=16000" in query_param_string
 
 
 def test_to_dict():
@@ -75,7 +75,7 @@ async def test_websocket_async(client: Neuphonic, mocker: MockerFixture):
     )
     await ws.close()
 
-    tts_config = TTSConfig(temperature=0.8)
+    tts_config = TTSConfig(sampling_rate=16000)
     await ws.open(tts_config=tts_config)
     ssl_context = mock_connect.call_args.kwargs["ssl"]
     mock_connect.assert_called_with(
@@ -170,9 +170,8 @@ async def test_clone_voice(client: Neuphonic, mocker: MockerFixture):
         assert return_value["data"] == response.data
 
         # Ensure httpx.post was called with correct parameters
-        base_url = os.getenv("NEUPHONIC_API_URL", "default-api-url")
         mock_post.assert_called_once_with(
-            f"https://{base_url}/voices?voice_name={voice_name}",
+            f"{client.voices.http_url}/voices?voice_name={voice_name}",
             json=None,
             params={"lang_code": "en", "voice_tags": voice_tags_adapted},
             files={"voice_file": mocker.ANY},  # Matches the file object
@@ -210,9 +209,8 @@ def test_delete_voice(client: Neuphonic, mocker: MockerFixture):
     assert return_value["data"] == response.data
 
     # Assert the HTTP method and endpoint were called correctly
-    base_url = os.getenv("NEUPHONIC_API_URL")
     mock_delete.assert_called_once_with(
-        f"https://{base_url}/voices/{voice_id}",
+        f"{client.voices.http_url}/voices/{voice_id}",
         headers={"x-api-key": mocker.ANY},  # Ensures api key was present
         timeout=10,
     )

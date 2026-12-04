@@ -1,6 +1,8 @@
 import asyncio
+import logging
 import websockets
-from typing import Callable, Union
+from websockets.exceptions import ConnectionClosed, ConnectionClosedOK, InvalidStatus
+from typing import Callable, Optional, Union
 import json
 import ssl
 import certifi
@@ -16,8 +18,15 @@ from pyneuphonic.models import (
     BaseConfig,
     AgentConfig,
     AgentResponse,
+    NeuphonicError,
 )
+from pyneuphonic.markup import STOP, RESET, CANCEL
 from pydantic import BaseModel
+
+logger = logging.getLogger("pyneuphonic")
+
+_CLOSED = object()
+"""Queued when the connection ends, so `receive()` raises instead of waiting forever."""
 
 
 class AsyncWebsocketBase(Endpoint, ABC):
@@ -48,6 +57,7 @@ class AsyncWebsocketBase(Endpoint, ABC):
 
         self._ws = None
         self._tasks = []
+        self._closed = True
 
         self.response_type = response_type
 
@@ -111,16 +121,32 @@ class AsyncWebsocketBase(Endpoint, ABC):
         config : Union[BaseConfig, dict]
             Configuration for the websocket connection.
         """
+        if not self._closed:
+            await self.close()
+
+        self.message_queue = asyncio.Queue()
+
         try:
             self._ws = await websockets.connect(
                 self.url(config),
                 ssl=self.ssl_context,
                 additional_headers=self.headers,
             )
+        except InvalidStatus as exce:
+            status = exce.response.status_code
+            reason = (exce.response.body or b"").decode(errors="replace").strip()
+            raise NeuphonicError(
+                f"Connection to Neuphonic server refused with status {status}"
+                + (f": {reason}" if reason else "."),
+                status_code=status,
+                errors=[reason] if reason else [],
+            ) from exce
         except Exception as exce:
-            raise Exception(
+            raise ConnectionError(
                 "Connection to Neuphonic server failed, please check your configuration."
-            )
+            ) from exce
+
+        self._closed = False
 
         if self.event_handlers.open is not None:
             await self.event_handlers.open()
@@ -129,26 +155,63 @@ class AsyncWebsocketBase(Endpoint, ABC):
         self._tasks.append(receive_task)
 
     async def _receive(self):
-        """
-        Receive messages from the websocket and handle them. This is created and launched as an
-        async task when when self.open is called.
-        """
+        """Run as a task from `open`: dispatch each message until the connection ends."""
+        ws = self._ws  # a handler may reopen the client: this task only ever owns `ws`
+        refused = False
+
         try:
-            async for message in self._ws:
+            async for message in ws:
                 if isinstance(message, str):
-                    message = APIResponse[self.response_type](**json.loads(message))
-
-                    if self.event_handlers.message is not None:
-                        await self.event_handlers.message(message)
-                    else:
-                        await self.message_queue.put(message)
+                    refused = await self._dispatch(json.loads(message)) or refused
+        except ConnectionClosed as e:
+            # The server closes the socket right after a refusal, which was already reported.
+            # Behind a proxy that close can arrive as abnormal (1006) rather than OK (1000).
+            if not (refused or isinstance(e, ConnectionClosedOK)):
+                await self._handle_error(e)
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
-            raise Exception("Message from websocket could not be received correctly.")
+            await self._handle_error(e)
         finally:
-            if self.event_handlers.close:
-                await self.event_handlers.close()
+            try:
+                if self.event_handlers.close:
+                    await self.event_handlers.close()
+            finally:
+                if self._ws is ws:
+                    await self.close()
 
-            await self.close()
+    async def _dispatch(self, payload: dict) -> bool:
+        """
+        Send a message to the `message` handler or the `receive` queue. A refusal (`message`
+        and no `data`) becomes a NeuphonicError for the `error` handler or `receive` instead;
+        returns True for a refusal.
+        """
+        if "data" not in payload and "message" in payload:
+            context_id = payload.get("context_id")
+            await self._handle_error(
+                NeuphonicError(
+                    payload["message"],
+                    context_id=None if context_id is None else str(context_id),
+                )
+            )
+            return True
+
+        message = APIResponse[self.response_type](**payload)
+
+        if self.event_handlers.message is not None:
+            await self.event_handlers.message(message)
+        else:
+            await self.message_queue.put(message)
+
+        return False
+
+    async def _handle_error(self, error: Exception):
+        if self.event_handlers.error is not None:
+            await self.event_handlers.error(error)
+        elif self.event_handlers.message is not None:
+            logger.error(f"Websocket error with no error handler set: {error}")
+        else:
+            await self.message_queue.put(error)
 
     async def send(self, message: Union[str, dict], *args, **kwargs):
         """
@@ -163,6 +226,8 @@ class AsyncWebsocketBase(Endpoint, ABC):
         ------
         AssertionError
             If the message is not a string or dictionary.
+        ConnectionError
+            If the connection is not open, e.g. the server closed it after refusing a request.
         """
         assert isinstance(
             message, (str, dict)
@@ -170,7 +235,14 @@ class AsyncWebsocketBase(Endpoint, ABC):
 
         message = message if isinstance(message, str) else json.dumps(message)
 
-        await self._ws.send(message)
+        if self._closed:
+            raise ConnectionError("The websocket connection is closed.")
+
+        try:
+            await self._ws.send(message)
+        except ConnectionClosed as e:
+            # e.g. the server closes the socket right after refusing a request.
+            raise ConnectionError("The websocket connection is closed.") from e
 
     async def receive(self):
         """
@@ -181,14 +253,39 @@ class AsyncWebsocketBase(Endpoint, ABC):
         -------
         APIResponse
             The next message in the queue.
+
+        Raises
+        ------
+        NeuphonicError
+            If the server refused a request and no `error` handler is set.
+        ConnectionError
+            If the connection has closed and every message has been received.
         """
-        return await self.message_queue.get()
+        message = await self.message_queue.get()
+
+        if message is _CLOSED:
+            self.message_queue.put_nowait(_CLOSED)
+            raise ConnectionError("The websocket connection is closed.")
+
+        if isinstance(message, Exception):
+            raise message
+
+        return message
 
     async def close(self):
-        """
-        Close the websocket connection and cancel all tasks.
-        """
+        """Close the connection and cancel its tasks. Safe to call more than once."""
+        if self._closed:
+            return
+
+        self._closed = True
+        # Queued here, not in `_receive`: that task may be cancelled before it ever starts.
+        self.message_queue.put_nowait(_CLOSED)
+        current = asyncio.current_task()
+
         for task in self._tasks:
+            if task is current or task.done():
+                continue
+
             task.cancel()
 
             try:
@@ -196,7 +293,10 @@ class AsyncWebsocketBase(Endpoint, ABC):
             except asyncio.CancelledError:
                 pass
 
-        await self._ws.close()
+        self._tasks = [task for task in self._tasks if task is current]
+
+        if self._ws is not None:
+            await self._ws.close()
 
 
 class AsyncTTSWebsocketClient(AsyncWebsocketBase):
@@ -229,31 +329,62 @@ class AsyncTTSWebsocketClient(AsyncWebsocketBase):
 
     async def open(self, tts_config: Union[TTSConfig, dict] = TTSConfig()):
         """
-        See AsyncWebsocketClientBase.open
+        See AsyncWebsocketClientBase.open. Raises NeuphonicError if the server refuses the
+        connection (e.g. invalid API key, connection limit, unknown `voice_id`).
         """
         await super().open(tts_config)
 
-    async def send(self, message: Union[str, dict], autocomplete=False):
+    async def send(
+        self,
+        message: Union[str, dict],
+        autocomplete: bool = False,
+        context_id: Optional[str] = None,
+    ):
         """
-        Send a message through the TTS websocket. This handles autocompletion of messages as well.
+        Send text through the TTS websocket.
 
         Parameters
         ----------
         message : Union[str, dict]
-            The message to send.
+            The text to send, or a dict such as ``{"text": "...", "context_id": "1"}``.
         autocomplete : bool, optional
-            Whether to send an autocomplete '<STOP>' signal, by default False
+            Follow the text with `<STOP>`, so everything sent so far is spoken.
+        context_id : Optional[str], optional
+            Returned on every audio message for this text, to match audio to its request.
         """
+        if context_id is not None:
+            if isinstance(message, str):
+                message = {"text": message}
+            message = {**message, "context_id": context_id}
+
         await super().send(message=message)
 
         if autocomplete:
-            await self.complete()
+            await self.complete(context_id=context_id)
 
-    async def complete(self):
+    async def complete(self, context_id: Optional[str] = None):
+        """Send `<STOP>`, so the server speaks everything sent so far."""
+        message = {"text": f" {STOP}"}
+
+        if context_id is not None:
+            message["context_id"] = context_id
+
+        await super().send(message)
+
+    async def reset(self, context_id: Optional[str] = None):
+        """Send `<RESET>`: speak what was sent so far, then start a fresh utterance whose word
+        timings start again from zero."""
+        await super().send(
+            RESET if context_id is None else {"text": RESET, "context_id": context_id}
+        )
+
+    async def cancel(self):
         """
-        Send a completion signal '<STOP>' through the TTS websocket.
+        Send `<CANCEL>`: drop unspoken text and stop generating. Audio already in flight can
+        still arrive and a cancelled utterance gets no `stop=True` message, so skip audio whose
+        `context_id` isn't the current one. Cancelled text is still billed.
         """
-        await self.send({"text": " <STOP>"})
+        await super().send(CANCEL)
 
 
 class AsyncAgentWebsocketClient(AsyncWebsocketBase):

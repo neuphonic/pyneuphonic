@@ -23,7 +23,7 @@ class Neuphonic:
         Parameters
         ----------
         api_key
-            Your API key. Generate this on https://beta.neuphonic.com. If this is not passed in,
+            Your API key. Generate this on https://app.neuphonic.com. If this is not passed in,
             it needs to be set in your environment and retrievable via `os.getenv('NEUPHONIC_API_KEY')`
         base_url : Optional[str], optional
             The base url pointing to which regional deployment to use. If this is not passed on

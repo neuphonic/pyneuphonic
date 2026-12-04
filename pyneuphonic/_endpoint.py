@@ -34,18 +34,28 @@ class Endpoint:
     def base_url(self):
         return self._base_url
 
+    _LOCAL_HOSTS = ("localhost", "127.0.0.1", "0.0.0.0", "[::1]")
+
+    def _host(self) -> str:
+        """`base_url` without any scheme or trailing slash, e.g. `api.neuphonic.com`."""
+        return self.base_url.split("://", 1)[-1].rstrip("/")
+
     def _is_localhost(self):
-        return True if "localhost" in self.base_url else False
+        if "://" in self.base_url:
+            return self.base_url.split("://", 1)[0] in ("http", "ws")
+
+        host = self._host().split("/", 1)[0]
+        return any(host == h or host.startswith(f"{h}:") for h in self._LOCAL_HOSTS)
 
     @property
     def http_url(self):
         prefix = "http" if self._is_localhost() else "https"
-        return f"{prefix}://{self.base_url}"
+        return f"{prefix}://{self._host()}"
 
     @property
     def ws_url(self):
         prefix = "ws" if self._is_localhost() else "wss"
-        return f"{prefix}://{self.base_url}"
+        return f"{prefix}://{self._host()}"
 
     def raise_for_status(self, response: httpx.Response, message: Optional[str] = None):
         """

@@ -102,7 +102,8 @@ class AudioPlayer:
                         "`pyneuphonic.models.APIResponse[TTSResponse]`"
                     )
 
-                self.play(message.data.audio)
+                if message.data is not None and message.data.audio:
+                    self.play(message.data.audio)
         else:
             raise TypeError(
                 "`data` must be of type bytes or an Iterator of APIResponse[TTSResponse]"
@@ -187,7 +188,8 @@ class AsyncAudioPlayer(AudioPlayer):
                         "`pyneuphonic.models.APIResponse[TTSResponse]`"
                     )
 
-                await self.play(message.data.audio)
+                if message.data is not None and message.data.audio:
+                    await self.play(message.data.audio)
         else:
             raise TypeError(
                 "`data` must be of type bytes or an AsyncIterator of APIResponse[TTSResponse]"
@@ -199,7 +201,8 @@ class AsyncAudioPlayer(AudioPlayer):
             await self.playback_queue.put(data)
         elif isinstance(data, AsyncIterator):
             async for message in data:
-                await self.playback_queue.put(message.data.audio)
+                if message.data is not None and message.data.audio:
+                    await self.playback_queue.put(message.data.audio)
         else:
             raise TypeError(
                 "`data` must be of type bytes or an AsyncIterator of APIResponse[TTSResponse]"

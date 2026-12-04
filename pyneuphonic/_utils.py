@@ -37,7 +37,8 @@ def save_audio(
                         "`audio_bytes` must be an Iterator yielding an object of type"
                         "`pyneuphonic.models.APIResponse[TTSResponse]`"
                     )
-                wav_file.writeframes(message.data.audio)
+                if message.data is not None and message.data.audio:
+                    wav_file.writeframes(message.data.audio)
 
 
 async def async_save_audio(
@@ -74,4 +75,5 @@ async def async_save_audio(
                         "`audio_bytes` must be an AsyncIterator yielding an object of type"
                         "`pyneuphonic.models.APIResponse[TTSResponse]`"
                     )
-                wav_file.writeframes(message.data.audio)
+                if message.data is not None and message.data.audio:
+                    wav_file.writeframes(message.data.audio)

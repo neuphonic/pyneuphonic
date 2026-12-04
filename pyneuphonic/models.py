@@ -1,5 +1,6 @@
 from pydantic import BaseModel as BaseModel, field_validator, ConfigDict, Field
 from typing import List, Optional, Callable, Awaitable, Union
+from urllib.parse import urlencode
 import base64
 from enum import Enum
 from typing import Generic, TypeVar
@@ -17,9 +18,12 @@ class BaseConfig(BaseModel):
     model_config = ConfigDict(extra="allow")
 
     def to_query_params(self) -> str:
-        """Generate a query parameter string from the object, excluding None values."""
-        params = to_dict(self)
-        return "&".join(f"{key}={value}" for key, value in params.items())
+        """URL-encoded query string of the non-None values; booleans as `true`/`false`."""
+        params = {
+            key: str(value).lower() if isinstance(value, bool) else value
+            for key, value in to_dict(self).items()
+        }
+        return urlencode(params)
 
 
 class AgentConfig(BaseConfig):
@@ -103,18 +107,14 @@ class AgentConfig(BaseConfig):
 class TTSConfig(BaseConfig):
     """
     Model parameters for the text-to-speech endpoints.
+
+    See https://docs.neuphonic.com/build-group/text-to-speech#text-to-speech-configuration
     """
 
     speed: Optional[float] = Field(
         default=1.0,
-        description="Playback speed of the audio.",
-        examples=[0.7, 1.0, 1.5],
-    )
-
-    temperature: Optional[float] = Field(
-        default=None,
-        description="Randomness introduced into the text-to-speech model. Range: 0 to 1.0.",
-        examples=[0.5, 0.7],
+        description="Accepted for compatibility; the server ignores it.",
+        examples=[1.0],
     )
 
     lang_code: str = Field(
@@ -148,6 +148,18 @@ class TTSConfig(BaseConfig):
         default=None,
         description="An output format for the audio.",
         examples=["wav", "mp3"],
+    )
+
+    timestamps: Optional[bool] = Field(
+        default=None,
+        description="Websocket only. Return word timings (`alignment`) with the audio.",
+        examples=[True],
+    )
+
+    ipa_key: Optional[str] = Field(
+        default=None,
+        description="Regional variant for `<phoneme:...>` tags.",
+        examples=["es-castilian", "pt-br"],
     )
 
 
@@ -216,6 +228,61 @@ class AudioBaseModel(BaseModel):
         raise ValueError("`audio` must be a base64 encoded string or bytes.")
 
 
+class WordTiming(BaseModel):
+    """One word: its timing in ms, and `text[char_start:char_end]` in the text you sent."""
+
+    text: str
+    start_ms: float
+    duration_ms: float
+    char_start: int
+    char_end: int
+
+    @property
+    def end_ms(self) -> float:
+        return self.start_ms + self.duration_ms
+
+
+class Alignment(BaseModel):
+    """
+    Word timings sent with `TTSConfig(timestamps=True)`. The lists line up by index. Times and
+    character offsets count from the start of the stream, i.e. offsets index everything sent
+    since the connection opened, joined; both restart at zero after `<RESET>`/`<CANCEL>`.
+    """
+
+    model_config = ConfigDict(populate_by_name=True, extra="allow")
+
+    units: List[str] = Field(default_factory=list)
+    unit_start_times_ms: List[float] = Field(
+        default_factory=list, alias="unitStartTimesMs"
+    )
+    unit_durations_ms: List[float] = Field(
+        default_factory=list, alias="unitDurationsMs"
+    )
+    char_start_offsets: List[int] = Field(
+        default_factory=list, alias="charStartOffsets"
+    )
+    char_end_offsets: List[int] = Field(default_factory=list, alias="charEndOffsets")
+
+    @property
+    def words(self) -> List[WordTiming]:
+        return [
+            WordTiming(
+                text=text,
+                start_ms=start,
+                duration_ms=duration,
+                char_start=char_start,
+                char_end=char_end,
+            )
+            for text, start, duration, char_start, char_end in zip(
+                self.units,
+                self.unit_start_times_ms,
+                self.unit_durations_ms,
+                self.char_start_offsets,
+                self.char_end_offsets,
+            )
+        ]
+
+
 class TTSResponse(AudioBaseModel):
     """Structure of data received from TTS endpoints, when using any client in `Neuphonic.tts`."""
 
@@ -228,6 +295,31 @@ class TTSResponse(AudioBaseModel):
         description="Sampling rate of the audio snippet.",
         examples=[8000, 16000, 22050, 24000],
     )
+
+    stop: Optional[bool] = Field(
+        default=None,
+        description="Websocket only. True on the last message after a `<STOP>`.",
+    )
+
+    context_id: Optional[str] = Field(
+        default=None,
+        description="Websocket only. The `context_id` sent with this audio's text.",
+    )
+
+    alignment: Optional[Alignment] = Field(
+        default=None,
+        description="Websocket only, with `timestamps=True`: this message's word timings.",
+    )
+
+    alignment_unavailable: Optional[str] = Field(
+        default=None,
+        description="Why no timings will come (e.g. the voice has no timing data).",
+    )
+
+    @field_validator("context_id", mode="before")
+    def parse_context_id(cls, v):
+        """The server echoes `context_id` as sent, which may be a number."""
+        return None if v is None else str(v)
 
 
 class AgentResponse(AudioBaseModel):
@@ -262,3 +354,21 @@ class WebsocketEventHandlers(BaseModel):
     message: Optional[Callable[[APIResponse[T]], Awaitable[None]]] = None
     close: Optional[Callable[[], Awaitable[None]]] = None
     error: Optional[Callable[[Exception], Awaitable[None]]] = None
+
+
+class NeuphonicError(Exception):
+    """The server refused a request: `message` says why. Raised, or passed to the websocket
+    `error` handler."""
+
+    def __init__(
+        self,
+        message: str,
+        status_code: Optional[int] = None,
+        errors: Optional[List[str]] = None,
+        context_id: Optional[str] = None,
+    ):
+        super().__init__(message)
+        self.message = message
+        self.status_code = status_code
+        self.errors = errors
+        self.context_id = context_id
